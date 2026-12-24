@@ -101,8 +101,8 @@
 
     .icon-btn {
       appearance: none;
-      border: 1px solid rgba(185, 199, 219, 0.14);
-      background: rgba(6, 12, 24, 0.65);
+      border: 1px solid rgba(185, 199, 219, 0.16);
+      background: rgba(6, 12, 24, 0.82);
       color: var(--text-muted);
       font-family: var(--mono);
       font-size: clamp(9px, 1.45vh, 11px);
@@ -111,7 +111,6 @@
       border-radius: 5px;
       cursor: pointer;
       transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
-      backdrop-filter: blur(6px);
       line-height: 1.3;
     }
 
@@ -439,10 +438,11 @@
       const PADDLE_WIDE_W = 148;
       const PADDLE_H = 10;
       const BALL_RADIUS = 3.15;
-      const MAX_BALLS = 320;
-      const MAX_PARTICLES = 180;
+      const IS_COARSE_POINTER = window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
+      const MAX_BALLS = 240;
+      const MAX_PARTICLES = 64;
       const MAX_POWERUPS = 6;
-      const TRAIL_LEN = 8; // number of historical points per ball
+      const TRAIL_LEN = 6; // compact zero-GC ring buffer per ball
       const WIDE_DURATION = 5.0;
       const SLOW_DURATION = 6.0;
       const SLOW_FACTOR = 0.58;
@@ -453,7 +453,7 @@
           id: 1,
           label: "STAGE 01",
           desc: "宽口热身 · 无内挡板",
-          gateHalfW: 30,
+          gateHalfW: 32,
           pitch: 8.4,
           brickGap: 1.5,
           circleR: 22.4,
@@ -471,15 +471,15 @@
           id: 4,
           label: "STAGE 04",
           desc: "双挡分流 · 中等窄口",
-          gateHalfW: 20,
+          gateHalfW: 23,
           pitch: 7.4,
           brickGap: 1.3,
           circleR: 26.8,
           cutY: 17,
           baseSpeed: 455,
           blockers: [
-            { x: RING_CX - 66, y: 506, w: 66, h: 6 },
-            { x: RING_CX + 66, y: 506, w: 66, h: 6 }
+            { x: RING_CX - 66, y: 506, w: 62, h: 6 },
+            { x: RING_CX + 66, y: 506, w: 62, h: 6 }
           ],
           palette: {
             edge: [224, 146, 72],
@@ -492,14 +492,14 @@
           id: 8,
           label: "STAGE 08",
           desc: "狭缝漏斗 · 宽内挡板",
-          gateHalfW: 15,
+          gateHalfW: 18,
           pitch: 6.7,
           brickGap: 1.2,
           circleR: 30.6,
           cutY: 20,
           baseSpeed: 475,
           blockers: [
-            { x: RING_CX, y: 512, w: 172, h: 6 }
+            { x: RING_CX, y: 512, w: 132, h: 6 }
           ],
           palette: {
             edge: [216, 108, 124],
@@ -512,14 +512,14 @@
           id: 12,
           label: "STAGE 12",
           desc: "原作同款 · 3,379 砖块",
-          gateHalfW: 11.5,
+          gateHalfW: 15.5,
           pitch: 6.1,
           brickGap: 1.1,
           circleR: 34.3, // verified exact 3,379 bricks with cutY = 24
           cutY: 24,
           baseSpeed: 485,
           blockers: [
-            { x: RING_CX, y: 516, w: 148, h: 6 }
+            { x: RING_CX, y: 516, w: 108, h: 6 }
           ],
           palette: {
             edge: [218, 114, 102],
@@ -607,15 +607,15 @@
 
         brick(clearedRatio, activeBalls) {
           const now = performance.now();
-          const cooldown = activeBalls > 60 ? 32 : activeBalls > 15 ? 24 : 18;
+          const cooldown = activeBalls > 80 ? 55 : activeBalls > 30 ? 38 : activeBalls > 12 ? 26 : 18;
           if (now - this.lastBrickMs < cooldown) return;
           this.lastBrickMs = now;
           const idx = Math.min(
             this.scale.length - 1,
             Math.floor((clearedRatio * 0.7 + Math.random() * 0.35) * this.scale.length)
           );
-          const vol = activeBalls > 80 ? 0.022 : 0.036;
-          this._tone(this.scale[idx], 0.065, "triangle", vol);
+          const vol = activeBalls > 80 ? 0.02 : 0.035;
+          this._tone(this.scale[idx], 0.06, "triangle", vol);
         }
 
         wall(isGate = false) {
@@ -680,15 +680,34 @@
       let gridRows = 0;
       let gridLeft = 0;
       let gridTop = 0;
+      let gridBottom = 0;
       let grid = new Uint8Array(0);
       let brickColors = [];
       let totalBricks = 0;
       let clearedBricks = 0;
 
-      // Gate geometry cache
+      // Gate & blocker geometry cache (precomputed once per stage — zero hot-loop allocations)
       let gateY = 0;
       let gateLeftX = 0;
       let gateRightX = 0;
+      let gateGapAngle = 0;
+      let blockerTopY = 0;
+      let blockerBottomY = 0;
+      let hasBlockers = false;
+
+      // Cached static radial background glow gradient
+      const bgGlowGrad = ctx.createRadialGradient(RING_CX, RING_CY, RING_R * 0.2, RING_CX, RING_CY, RING_R * 1.18);
+      bgGlowGrad.addColorStop(0, "rgba(252, 214, 188, 0.045)");
+      bgGlowGrad.addColorStop(0.75, "rgba(26, 48, 84, 0.03)");
+      bgGlowGrad.addColorStop(1, "rgba(4, 8, 18, 0)");
+
+      // Cached paddle gradients
+      const paddleNormalGrad = ctx.createLinearGradient(0, PADDLE_Y - PADDLE_H / 2, 0, PADDLE_Y + PADDLE_H / 2);
+      paddleNormalGrad.addColorStop(0, "#ffaa7c");
+      paddleNormalGrad.addColorStop(1, "#f27848");
+      const paddleWideGrad = ctx.createLinearGradient(0, PADDLE_Y - PADDLE_H / 2, 0, PADDLE_Y + PADDLE_H / 2);
+      paddleWideGrad.addColorStop(0, "#ffcf73");
+      paddleWideGrad.addColorStop(1, "#eba034");
 
       // Entities
       let balls = [];
@@ -757,11 +776,27 @@
         stage = STAGES[stageIndex];
         document.title = `CORE / BREAK · ${stage.label}`;
 
-        // Precompute exact gate join points on ring circumference
+        // Precompute exact gate join points & blocker bounds once
         const g = stage.gateHalfW;
         gateY = RING_CY + Math.sqrt(RING_R * RING_R - g * g);
         gateLeftX = RING_CX - g;
         gateRightX = RING_CX + g;
+        gateGapAngle = Math.asin(g / RING_R);
+        hasBlockers = stage.blockers.length > 0;
+        if (hasBlockers) {
+          blockerTopY = Infinity;
+          blockerBottomY = -Infinity;
+          for (let i = 0; i < stage.blockers.length; i++) {
+            const bl = stage.blockers[i];
+            const top = bl.y - bl.h / 2;
+            const bot = bl.y + bl.h / 2;
+            if (top < blockerTopY) blockerTopY = top;
+            if (bot > blockerBottomY) blockerBottomY = bot;
+          }
+        } else {
+          blockerTopY = gateY - 12;
+          blockerBottomY = gateY - 12;
+        }
 
         const maxR = Math.floor(stage.circleR);
         const minY = -maxR;
@@ -775,6 +810,7 @@
         const brickSize = p - stage.brickGap;
         gridLeft = RING_CX - (gridCols * p) / 2;
         gridTop = RING_CY + (minY - 0.5) * p;
+        gridBottom = gridTop + gridRows * p;
 
         grid = new Uint8Array(gridCols * gridRows);
         brickColors = new Array(gridCols * gridRows);
@@ -1053,11 +1089,21 @@
 
         const vn = b.vx * nx + b.vy * ny;
         if (vn < 0) {
+          // If an upward-moving ball grazes the bottom tip of a gate post near the slot, funnel it smoothly into the neck
+          if (isGatePost && b.vy < 0 && t > 0.72 && Math.abs(b.x - RING_CX) <= stage.gateHalfW + 3.5) {
+            const spd = Math.sqrt(b.vx * b.vx + b.vy * b.vy) || stage.baseSpeed;
+            const inwardDir = b.x < RING_CX ? 1 : -1;
+            b.vx = inwardDir * spd * 0.24;
+            b.vy = -spd * 0.97;
+            sound.wall(true);
+            return true;
+          }
+
           b.vx -= 2 * vn * nx;
           b.vy -= 2 * vn * ny;
           preventHorizontalTrap(b);
           sound.wall(isGatePost);
-          if (isGatePost) {
+          if (isGatePost && balls.length < 40) {
             spawnSparks(cx, cy, "#d6e4f7", 2);
           }
         }
@@ -1073,6 +1119,8 @@
         const dy = b.y - closestY;
         const distSq = dx * dx + dy * dy;
         if (distSq >= b.r * b.r) return false;
+
+        const hitUnderside = dy > 0 && Math.abs(dy) >= Math.abs(dx) && b.vy < 0;
 
         if (distSq > 0.00001) {
           const dist = Math.sqrt(distSq);
@@ -1096,6 +1144,17 @@
             b.y += b.y < ry ? -oy : oy;
             b.vy = -b.vy;
           }
+        }
+
+        // Deflect upward balls striking the underside of the inner blocker sideways into the chamber
+        // instead of spitting them straight back down out of the narrow bottle mouth.
+        if (hitUnderside) {
+          const spd = Math.sqrt(b.vx * b.vx + b.vy * b.vy) || stage.baseSpeed;
+          const relX = (b.x - rx) / halfW;
+          const dir = Math.abs(relX) > 0.04 ? (relX > 0 ? 1 : -1) : (b.vx >= 0 ? 1 : -1);
+          const sideFrac = Math.max(0.68, Math.min(0.88, 0.72 + Math.abs(relX) * 0.25));
+          b.vx = dir * spd * sideFrac;
+          b.vy = Math.abs(spd * Math.sqrt(Math.max(0.12, 1 - sideFrac * sideFrac)));
         }
 
         preventHorizontalTrap(b);
@@ -1159,7 +1218,6 @@
         bricksSinceBreach++;
         brickCtx.clearRect(bestCol * p, bestRow * p, p, p);
 
-        const color = brickColors[bestIdx] || "#fce2ca";
         const bx = gridLeft + (bestCol + 0.5) * p;
         const by = gridTop + (bestRow + 0.5) * p;
 
@@ -1167,12 +1225,13 @@
         const dx = b.x - bestCx;
         const dy = b.y - bestCy;
         if (bestDistSq > 0.0001) {
+          const dist = Math.sqrt(bestDistSq);
           if (Math.abs(dx) > Math.abs(dy)) {
             b.vx = dx > 0 ? Math.abs(b.vx) : -Math.abs(b.vx);
-            b.x += dx > 0 ? (b.r - Math.sqrt(bestDistSq)) : -(b.r - Math.sqrt(bestDistSq));
+            b.x += dx > 0 ? (b.r - dist) : -(b.r - dist);
           } else {
             b.vy = dy > 0 ? Math.abs(b.vy) : -Math.abs(b.vy);
-            b.y += dy > 0 ? (b.r - Math.sqrt(bestDistSq)) : -(b.r - Math.sqrt(bestDistSq));
+            b.y += dy > 0 ? (b.r - dist) : -(b.r - dist);
           }
         } else {
           const rx = b.x - bx;
@@ -1184,7 +1243,10 @@
           }
         }
 
-        spawnSparks(bx, by, color, balls.length > 100 ? 1 : 2);
+        if (balls.length < 60) {
+          const color = brickColors[bestIdx] || "#fce2ca";
+          spawnSparks(bx, by, color, balls.length > 25 ? 1 : 2);
+        }
         sound.brick(clearedBricks / totalBricks, balls.length);
         maybeDropPowerup(bx, by);
 
@@ -1243,14 +1305,17 @@
           slowTimer = Math.max(0, slowTimer - dt);
         }
 
-        // Update particles
+        // Update particles (O(1) swap-and-pop)
         for (let i = particles.length - 1; i >= 0; i--) {
           const pt = particles[i];
           pt.x += pt.vx * dt;
           pt.y += pt.vy * dt;
           pt.vy += 120 * dt;
           pt.life -= dt;
-          if (pt.life <= 0) particles.splice(i, 1);
+          if (pt.life <= 0) {
+            particles[i] = particles[particles.length - 1];
+            particles.pop();
+          }
         }
 
         // Update popups
@@ -1307,23 +1372,65 @@
           }
         }
 
-        // Dynamic sub-stepping to completely eliminate tunneling
-        let maxSpeed = stage.baseSpeed * 1.1;
+        // Normalize ball speeds once per frame and compute bounded substeps (no mobile lag death-spiral!)
+        const speedOutside = getTargetSpeed(false);
+        const speedInside = getTargetSpeed(true);
         for (let i = 0; i < balls.length; i++) {
-          normalizeBallSpeed(balls[i]);
-          const spd = Math.hypot(balls[i].vx, balls[i].vy);
-          if (spd > maxSpeed) maxSpeed = spd;
+          const b = balls[i];
+          const target = b.inside ? speedInside : speedOutside;
+          const spdSq = b.vx * b.vx + b.vy * b.vy;
+          if (spdSq < 0.01) {
+            b.vx = 0;
+            b.vy = -target;
+          } else {
+            const inv = target / Math.sqrt(spdSq);
+            b.vx *= inv;
+            b.vy *= inv;
+          }
         }
-        const substeps = Math.max(4, Math.min(18, Math.ceil((maxSpeed * dt) / 1.1)));
+
+        const maxSpeed = Math.max(speedOutside, speedInside);
+        const substeps = Math.max(2, Math.min(6, Math.ceil((maxSpeed * dt) / 1.9)));
         const sdt = dt / substeps;
+
+        // Precompute scalar constants for inner hot loop
+        const ringRSq = RING_R * RING_R;
+        const innerCheckR = RING_R - BALL_RADIUS;
+        const innerCheckRSq = innerCheckR * innerCheckR;
+        const outerCheckR = RING_R + BALL_RADIUS;
+        const outerCheckRSq = outerCheckR * outerCheckR;
+        const outerExitRSq = (RING_R + BALL_RADIUS * 2) * (RING_R + BALL_RADIUS * 2);
+        const gHalfW = stage.gateHalfW;
+        const gExitHalfW = gHalfW * 0.52;
+        const gateBandTop = gateY - 12;
+        const gateBandBot = gateY + POST_LEN + 12;
+        const funnelBot = gateY + POST_LEN + 54;
+        const paddleBandTop = PADDLE_Y - PADDLE_H / 2 - BALL_RADIUS - 2;
+        const paddleBandBot = PADDLE_Y + PADDLE_H / 2 + BALL_RADIUS + 6;
+        const blockerCheckTop = blockerTopY - BALL_RADIUS - 6;
+        const blockerCheckBot = blockerBottomY + BALL_RADIUS + 6;
+        const gridCheckBot = gridBottom + BALL_RADIUS + 4;
+        const blockers = stage.blockers;
+        const blockerCount = blockers.length;
 
         for (let s = 0; s < substeps; s++) {
           for (let i = balls.length - 1; i >= 0; i--) {
             const b = balls[i];
             const prevDx = b.x - RING_CX;
             const prevDy = b.y - RING_CY;
-            const prevDist = Math.hypot(prevDx, prevDy);
-            const prevInsideRing = prevDist < RING_R;
+            const prevInsideRing = (prevDx * prevDx + prevDy * prevDy) < ringRSq;
+
+            // Gentle bottle-mouth funnel guidance when aiming upward near the neck from outside
+            if (!prevInsideRing && b.vy < -80 && b.y >= gateY - 4 && b.y <= funnelBot) {
+              const offsetX = RING_CX - b.x;
+              if (Math.abs(offsetX) <= gHalfW + 15) {
+                b.vx += offsetX * 5.2 * sdt;
+                const spd = Math.sqrt(b.vx * b.vx + b.vy * b.vy) || speedOutside;
+                const inv = speedOutside / spd;
+                b.vx *= inv;
+                b.vy *= inv;
+              }
+            }
 
             b.x += b.vx * sdt;
             b.y += b.vy * sdt;
@@ -1332,10 +1439,25 @@
             if (b.x - b.r < 2) {
               b.x = 2 + b.r;
               b.vx = Math.abs(b.vx);
+              // Keep outside balls from climbing into upper corners above the bottle
+              if (!prevInsideRing && b.y < RING_CY + 90) {
+                const spd = Math.sqrt(b.vx * b.vx + b.vy * b.vy) || speedOutside;
+                if (b.vy < spd * 0.48) {
+                  b.vy = spd * 0.52;
+                  b.vx = Math.sqrt(Math.max(0, spd * spd - b.vy * b.vy));
+                }
+              }
               sound.wall(false);
             } else if (b.x + b.r > VW - 2) {
               b.x = VW - 2 - b.r;
               b.vx = -Math.abs(b.vx);
+              if (!prevInsideRing && b.y < RING_CY + 90) {
+                const spd = Math.sqrt(b.vx * b.vx + b.vy * b.vy) || speedOutside;
+                if (b.vy < spd * 0.48) {
+                  b.vy = spd * 0.52;
+                  b.vx = -Math.sqrt(Math.max(0, spd * spd - b.vy * b.vy));
+                }
+              }
               sound.wall(false);
             }
             if (b.y - b.r < 2) {
@@ -1344,99 +1466,117 @@
               sound.wall(false);
             }
 
-            // Bottom miss check
+            // Bottom miss check (O(1) swap-and-pop removal)
             if (b.y - b.r > VH + 24) {
-              balls.splice(i, 1);
+              balls[i] = balls[balls.length - 1];
+              balls.pop();
               continue;
             }
 
-            // Paddle collision (only when moving downward)
+            // Paddle collision (Y-band culled; only when moving downward)
             if (
               b.vy > 0 &&
-              b.y + b.r >= PADDLE_Y - PADDLE_H / 2 &&
-              b.y - b.r <= PADDLE_Y + PADDLE_H / 2 + 4 &&
-              Math.abs(b.x - paddle.x) <= paddle.w / 2 + b.r
+              b.y >= paddleBandTop &&
+              b.y <= paddleBandBot &&
+              Math.abs(b.x - paddle.x) <= paddle.w * 0.5 + b.r
             ) {
-              const t = Math.max(-1, Math.min(1, (b.x - paddle.x) / (paddle.w / 2)));
-              const bounceAng = -Math.PI / 2 + t * 1.12; // ±64° surgical aiming
-              const spd = getTargetSpeed(false);
-              b.vx = Math.cos(bounceAng) * spd;
-              b.vy = Math.sin(bounceAng) * spd;
-              b.y = PADDLE_Y - PADDLE_H / 2 - b.r;
+              const t = Math.max(-1, Math.min(1, (b.x - paddle.x) / (paddle.w * 0.5)));
+              const bounceAng = -Math.PI / 2 + t * 1.04; // ±60° crisp, controllable aiming
+              b.vx = Math.cos(bounceAng) * speedOutside;
+              b.vy = Math.sin(bounceAng) * speedOutside;
+              b.y = PADDLE_Y - PADDLE_H * 0.5 - b.r;
               paddle.flash = Math.max(paddle.flash, 0.75);
               sound.paddle();
             }
 
-            // Vertical gate posts (capsule segments)
-            collideCapsuleSegment(b, gateLeftX, gateY, gateLeftX, gateY + POST_LEN, POST_RADIUS, true);
-            collideCapsuleSegment(b, gateRightX, gateY, gateRightX, gateY + POST_LEN, POST_RADIUS, true);
+            // Vertical gate posts (Y-band culled)
+            if (b.y >= gateBandTop && b.y <= gateBandBot) {
+              collideCapsuleSegment(b, gateLeftX, gateY, gateLeftX, gateY + POST_LEN, POST_RADIUS, true);
+              collideCapsuleSegment(b, gateRightX, gateY, gateRightX, gateY + POST_LEN, POST_RADIUS, true);
+            }
 
-            // Circular ring wall collision (exempt only inside the exact bottom slot)
-            const inGateOpening =
-              b.y >= gateY - 1.5 &&
-              Math.abs(b.x - RING_CX) < stage.gateHalfW - b.r * 0.15;
+            // Circular ring wall collision (with improved outside guiding & inside retention)
+            const dx = b.x - RING_CX;
+            const dy = b.y - RING_CY;
+            const distSq = dx * dx + dy * dy;
 
-            if (!inGateOpening) {
-              const dx = b.x - RING_CX;
-              const dy = b.y - RING_CY;
-              const dist = Math.hypot(dx, dy) || 0.0001;
-              const nx = dx / dist;
-              const ny = dy / dist;
-
-              if (prevInsideRing) {
-                if (dist + b.r > RING_R) {
-                  // Only skip if right inside the mouth opening slot
-                  const nearLip = Math.abs(dx) < stage.gateHalfW && dy > 0;
-                  if (!nearLip) {
-                    b.x = RING_CX + nx * (RING_R - b.r);
-                    b.y = RING_CY + ny * (RING_R - b.r);
-                    const vn = b.vx * nx + b.vy * ny;
-                    if (vn > 0) {
-                      b.vx -= 2 * vn * nx;
-                      b.vy -= 2 * vn * ny;
-                      preventHorizontalTrap(b);
-                      sound.wall(false);
-                    }
+            if (prevInsideRing) {
+              if (distSq > innerCheckRSq) {
+                // One-way retention: balls inside only exit if centered in the inner half of the mouth and falling steeply
+                const spd = Math.sqrt(b.vx * b.vx + b.vy * b.vy) || speedInside;
+                const canExit = dy > 0 && Math.abs(dx) < gExitHalfW && b.vy > spd * 0.65;
+                if (!canExit) {
+                  const dist = Math.sqrt(distSq) || 0.0001;
+                  const nx = dx / dist;
+                  const ny = dy / dist;
+                  b.x = RING_CX + nx * innerCheckR;
+                  b.y = RING_CY + ny * innerCheckR;
+                  const vn = b.vx * nx + b.vy * ny;
+                  if (vn > 0) {
+                    b.vx -= 2 * vn * nx;
+                    b.vy -= 2 * vn * ny;
+                    preventHorizontalTrap(b);
+                    sound.wall(false);
                   }
                 }
-              } else {
-                if (dist - b.r < RING_R) {
-                  const nearLip = Math.abs(dx) < stage.gateHalfW && dy > 0;
-                  if (!nearLip) {
-                    b.x = RING_CX + nx * (RING_R + b.r);
-                    b.y = RING_CY + ny * (RING_R + b.r);
-                    const vn = b.vx * nx + b.vy * ny;
-                    if (vn < 0) {
-                      b.vx -= 2 * vn * nx;
-                      b.vy -= 2 * vn * ny;
-                      preventHorizontalTrap(b);
-                      sound.wall(false);
+              }
+            } else {
+              if (distSq < outerCheckRSq) {
+                // Forgiving upward entry through the full gate width
+                const enteringMouth = dy > 0 && Math.abs(dx) < gHalfW - b.r * 0.15;
+                if (!enteringMouth) {
+                  const dist = Math.sqrt(distSq) || 0.0001;
+                  const nx = dx / dist;
+                  const ny = dy / dist;
+                  b.x = RING_CX + nx * outerCheckR;
+                  b.y = RING_CY + ny * outerCheckR;
+                  const vn = b.vx * nx + b.vy * ny;
+                  if (vn < 0) {
+                    b.vx -= 2 * vn * nx;
+                    b.vy -= 2 * vn * ny;
+
+                    // Guided outside bounce: keep rebounds cleanly directed toward the paddle lane
+                    // instead of spraying wildly upward into the upper corners outside the bottle.
+                    const spd = Math.sqrt(b.vx * b.vx + b.vy * b.vy) || speedOutside;
+                    const minDownVy = spd * 0.58;
+                    if (b.vy < minDownVy) {
+                      const signX = b.vx >= 0 ? 1 : -1;
+                      b.vy = minDownVy;
+                      b.vx = signX * Math.sqrt(Math.max(0, spd * spd - b.vy * b.vy));
                     }
+                    // If striking the outer lower arc very close to the mouth, tighten rebound toward center for quick re-aim
+                    if (dy > 0 && Math.abs(dx) < gHalfW + 34) {
+                      b.vx *= 0.65;
+                      const newSpd = Math.sqrt(b.vx * b.vx + b.vy * b.vy) || speedOutside;
+                      b.vx = (b.vx / newSpd) * speedOutside;
+                      b.vy = Math.abs((b.vy / newSpd) * speedOutside);
+                    }
+                    sound.wall(false);
                   }
                 }
               }
             }
 
-            // Inner blocker bar(s)
-            for (let k = 0; k < stage.blockers.length; k++) {
-              const bl = stage.blockers[k];
-              collideRect(b, bl.x, bl.y, bl.w, bl.h, true);
+            // Inner blocker bar(s) (Y-band culled)
+            if (hasBlockers && b.y >= blockerCheckTop && b.y <= blockerCheckBot) {
+              for (let k = 0; k < blockerCount; k++) {
+                const bl = blockers[k];
+                collideRect(b, bl.x, bl.y, bl.w, bl.h, true);
+              }
             }
 
-            // O(1) Brick grid collision
-            if (b.y < RING_CY + RING_R) {
+            // O(1) Brick grid collision (Y-band culled)
+            if (b.y <= gridCheckBot) {
               collideBrickGrid(b);
             }
 
-            // Update inside / breach tracking
-            const newDist = Math.hypot(b.x - RING_CX, b.y - RING_CY);
-            const nowInside = newDist < RING_R - b.r;
-            const blockerTopY = stage.blockers.length > 0
-              ? Math.min(...stage.blockers.map(bl => bl.y - bl.h / 2))
-              : gateY - 12;
-            if (!b.inside && nowInside) {
+            // Update inside / breach tracking (squared-distance, ZERO allocations)
+            const ndx = b.x - RING_CX;
+            const ndy = b.y - RING_CY;
+            const newDistSq = ndx * ndx + ndy * ndy;
+            if (!b.inside && newDistSq < innerCheckRSq) {
               b.inside = true;
-            } else if (b.inside && newDist > RING_R + b.r * 2) {
+            } else if (b.inside && newDistSq > outerExitRSq) {
               b.inside = false;
             }
             if (b.inside && !breachedThisAttempt && (b.y < blockerTopY - 2 || bricksSinceBreach > 0)) {
@@ -1464,10 +1604,12 @@
         }
       }
 
-      // ---------- High-DPI Canvas Renderer ----------
+      // ---------- High-DPI Canvas Renderer (Mobile-Optimized, Zero Per-Ball Gradients) ----------
       function resizeCanvas() {
         const rect = stageShell.getBoundingClientRect();
-        dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+        // Cap DPR at 1.5 on touch/mobile screens to keep Android Firefox fill-rate blazing fast at 60fps
+        const maxDpr = IS_COARSE_POINTER ? 1.5 : 2.0;
+        dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
         canvas.width = Math.max(1, Math.round(rect.width * dpr));
         canvas.height = Math.max(1, Math.round(rect.height * dpr));
       }
@@ -1539,27 +1681,31 @@
           ctx.fillStyle = "#5a6d8a";
           ctx.fillText("NO POWER-UP", VW - 22, 916);
         } else {
-          const bars = [];
-          if (wideTimer > 0) bars.push({ label: `WIDE ${wideTimer.toFixed(1)}s`, ratio: Math.min(1, wideTimer / WIDE_DURATION), color: "#f78a5c" });
-          if (slowTimer > 0) bars.push({ label: `SLOW ${slowTimer.toFixed(1)}s`, ratio: Math.min(1, slowTimer / SLOW_DURATION), color: "#4ea8ff" });
-
           const barW = 132;
-          bars.forEach((item, idx) => {
-            const by = 916 - idx * 24;
+          let slot = 0;
+          if (wideTimer > 0) {
+            const by = 916 - slot * 24;
+            const ratio = Math.min(1, wideTimer / WIDE_DURATION);
             ctx.font = "600 12px ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
-            ctx.fillStyle = item.color;
-            ctx.fillText(item.label, VW - 22, by - 4);
-
-            // Track
+            ctx.fillStyle = "#f78a5c";
+            ctx.fillText(`WIDE ${wideTimer.toFixed(1)}s`, VW - 22, by - 4);
             ctx.fillStyle = "rgba(185, 199, 219, 0.12)";
-            drawRoundedRect(VW - 22 - barW, by + 6, barW, 4, 2);
-            ctx.fill();
-
-            // Fill
-            ctx.fillStyle = item.color;
-            drawRoundedRect(VW - 22 - barW, by + 6, Math.max(2, barW * item.ratio), 4, 2);
-            ctx.fill();
-          });
+            ctx.fillRect(VW - 22 - barW, by + 6, barW, 4);
+            ctx.fillStyle = "#f78a5c";
+            ctx.fillRect(VW - 22 - barW, by + 6, Math.max(2, barW * ratio), 4);
+            slot++;
+          }
+          if (slowTimer > 0) {
+            const by = 916 - slot * 24;
+            const ratio = Math.min(1, slowTimer / SLOW_DURATION);
+            ctx.font = "600 12px ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
+            ctx.fillStyle = "#4ea8ff";
+            ctx.fillText(`SLOW ${slowTimer.toFixed(1)}s`, VW - 22, by - 4);
+            ctx.fillStyle = "rgba(185, 199, 219, 0.12)";
+            ctx.fillRect(VW - 22 - barW, by + 6, barW, 4);
+            ctx.fillStyle = "#4ea8ff";
+            ctx.fillRect(VW - 22 - barW, by + 6, Math.max(2, barW * ratio), 4);
+          }
         }
       }
 
@@ -1572,34 +1718,27 @@
         ctx.fillStyle = "#040812";
         ctx.fillRect(0, 0, VW, VH);
 
-        // Subtle inner ring ambient glow
-        const bgGrad = ctx.createRadialGradient(RING_CX, RING_CY, RING_R * 0.2, RING_CX, RING_CY, RING_R * 1.18);
-        bgGrad.addColorStop(0, "rgba(252, 214, 188, 0.045)");
-        bgGrad.addColorStop(0.75, "rgba(26, 48, 84, 0.03)");
-        bgGrad.addColorStop(1, "rgba(4, 8, 18, 0)");
-        ctx.fillStyle = bgGrad;
-        ctx.beginPath();
-        ctx.arc(RING_CX, RING_CY, RING_R * 1.18, 0, Math.PI * 2);
-        ctx.fill();
+        // Cached inner ring ambient glow (zero per-frame gradient allocation)
+        ctx.fillStyle = bgGlowGrad;
+        ctx.fillRect(RING_CX - RING_R * 1.2, RING_CY - RING_R * 1.2, RING_R * 2.4, RING_R * 2.4);
 
         // Offscreen Brick Matrix (single drawImage!)
         ctx.drawImage(brickCanvas, gridLeft, gridTop);
 
         // Breach ring flash pulse
         if (breachFlash > 0.01) {
-          ctx.strokeStyle = `rgba(210, 234, 255, ${breachFlash * 0.48})`;
-          ctx.lineWidth = 4.5 + (1 - breachFlash) * 8;
+          ctx.strokeStyle = `rgba(210, 234, 255, ${breachFlash * 0.45})`;
+          ctx.lineWidth = 4.5 + (1 - breachFlash) * 7;
           ctx.beginPath();
           ctx.arc(RING_CX, RING_CY, RING_R, 0, Math.PI * 2);
           ctx.stroke();
         }
 
         // Circular Ring Arena with exact bottom opening
-        const gapAngle = Math.asin(stage.gateHalfW / RING_R);
         ctx.strokeStyle = breachFlash > 0.1 ? "#eef6ff" : "#b9c7db";
         ctx.lineWidth = 1.6;
         ctx.beginPath();
-        ctx.arc(RING_CX, RING_CY, RING_R, Math.PI / 2 + gapAngle, Math.PI / 2 - gapAngle + Math.PI * 2);
+        ctx.arc(RING_CX, RING_CY, RING_R, Math.PI / 2 + gateGapAngle, Math.PI / 2 - gateGapAngle + Math.PI * 2);
         ctx.stroke();
 
         // Bottleneck Gate Posts (| |)
@@ -1615,7 +1754,7 @@
 
         // Subtle glowing breath inside the gate mouth when ball hasn't breached yet
         if (!breachedThisAttempt && mode !== "cleared") {
-          const pulse = 0.18 + 0.12 * Math.sin(globalTime * 4.2);
+          const pulse = 0.2 + 0.14 * Math.sin(globalTime * 4.2);
           ctx.fillStyle = `rgba(205, 224, 255, ${pulse})`;
           ctx.fillRect(gateLeftX + 2, gateY - 1, stage.gateHalfW * 2 - 4, 2.5);
         }
@@ -1631,22 +1770,23 @@
           ctx.stroke();
         }
 
-        // Falling Power-Ups
+        // Falling Power-Ups (zero shadowBlur — crisp halo stroke instead)
         for (let i = 0; i < powerups.length; i++) {
           const pu = powerups[i];
           const half = pu.size / 2;
           const color = pu.type === "x3" ? "#45d17d" : pu.type === "W" ? "#f4b644" : "#4ea8ff";
-          const fill = pu.type === "x3" ? "rgba(13, 42, 27, 0.92)" : pu.type === "W" ? "rgba(44, 31, 8, 0.92)" : "rgba(11, 32, 58, 0.92)";
-          ctx.save();
-          ctx.shadowColor = color;
-          ctx.shadowBlur = 10;
+          const glow = pu.type === "x3" ? "rgba(69,209,125,0.22)" : pu.type === "W" ? "rgba(244,182,68,0.22)" : "rgba(78,168,255,0.22)";
+          const fill = pu.type === "x3" ? "rgba(13, 42, 27, 0.94)" : pu.type === "W" ? "rgba(44, 31, 8, 0.94)" : "rgba(11, 32, 58, 0.94)";
+
+          ctx.fillStyle = glow;
+          ctx.fillRect(pu.x - half - 3, pu.y - half - 3, pu.size + 6, pu.size + 6);
+
           drawRoundedRect(pu.x - half, pu.y - half, pu.size, pu.size, 4);
           ctx.fillStyle = fill;
           ctx.fill();
           ctx.strokeStyle = color;
           ctx.lineWidth = 1.6;
           ctx.stroke();
-          ctx.restore();
 
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
@@ -1655,55 +1795,80 @@
           ctx.fillText(pu.type, pu.x, pu.y + 0.5);
         }
 
-        // Ball Trails (batch stroke for crisp speed!)
-        const trailAlphaBase = balls.length > 100 ? 0.24 : 0.38;
-        ctx.lineCap = "round";
-        ctx.lineWidth = balls.length > 120 ? 1.15 : 1.45;
-        for (let i = 0; i < balls.length; i++) {
-          const b = balls[i];
-          if (b.trailCount < 2) continue;
-          const oldest = (b.trailHead - b.trailCount + 1 + TRAIL_LEN) % TRAIL_LEN;
-          const grad = ctx.createLinearGradient(
-            b.trailX[oldest], b.trailY[oldest],
-            b.x, b.y
-          );
-          grad.addColorStop(0, "rgba(255, 255, 255, 0)");
-          grad.addColorStop(1, slowTimer > 0
-            ? `rgba(148, 208, 255, ${trailAlphaBase})`
-            : `rgba(255, 255, 255, ${trailAlphaBase})`);
-          ctx.strokeStyle = grad;
-          ctx.beginPath();
-          ctx.moveTo(b.trailX[oldest], b.trailY[oldest]);
-          for (let k = 1; k < b.trailCount; k++) {
-            const ti = (oldest + k) % TRAIL_LEN;
-            ctx.lineTo(b.trailX[ti], b.trailY[ti]);
-          }
-          ctx.lineTo(b.x, b.y);
-          ctx.stroke();
-        }
+        // Batched Ball Trails — ONLY 1–2 stroke() calls total for ALL balls, ZERO gradients!
+        const ballCount = balls.length;
+        if (ballCount > 0) {
+          ctx.lineCap = "butt";
+          if (ballCount > 70) {
+            // Ultra-fast single-pass batched motion streaks for 70..240 balls (locked 60fps on Android Firefox)
+            ctx.lineWidth = 1.15;
+            ctx.strokeStyle = slowTimer > 0 ? "rgba(148, 208, 255, 0.24)" : "rgba(255, 255, 255, 0.22)";
+            ctx.beginPath();
+            for (let i = 0; i < ballCount; i++) {
+              const b = balls[i];
+              if (b.trailCount < 2) continue;
+              const prevIdx = (b.trailHead - Math.min(3, b.trailCount - 1) + TRAIL_LEN) % TRAIL_LEN;
+              ctx.moveTo(b.trailX[prevIdx], b.trailY[prevIdx]);
+              ctx.lineTo(b.x, b.y);
+            }
+            ctx.stroke();
+          } else {
+            // Crisp 2-pass tapered batched trails (back tail + bright front head)
+            ctx.lineWidth = 1.2;
+            ctx.strokeStyle = slowTimer > 0 ? "rgba(148, 208, 255, 0.14)" : "rgba(255, 255, 255, 0.14)";
+            ctx.beginPath();
+            for (let i = 0; i < ballCount; i++) {
+              const b = balls[i];
+              if (b.trailCount < 3) continue;
+              const oldest = (b.trailHead - b.trailCount + 1 + TRAIL_LEN) % TRAIL_LEN;
+              const mid = (b.trailHead - Math.floor(b.trailCount / 2) + TRAIL_LEN) % TRAIL_LEN;
+              ctx.moveTo(b.trailX[oldest], b.trailY[oldest]);
+              ctx.lineTo(b.trailX[mid], b.trailY[mid]);
+            }
+            ctx.stroke();
 
-        // Balls
-        ctx.fillStyle = slowTimer > 0 ? "#d7eeff" : "#ffffff";
-        if (balls.length <= 28) {
-          ctx.save();
-          ctx.shadowColor = slowTimer > 0 ? "#6ec0ff" : "#ffffff";
-          ctx.shadowBlur = 7;
-          ctx.beginPath();
-          for (let i = 0; i < balls.length; i++) {
-            const b = balls[i];
-            ctx.moveTo(b.x + b.r, b.y);
-            ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+            ctx.lineWidth = 1.5;
+            ctx.strokeStyle = slowTimer > 0 ? "rgba(148, 208, 255, 0.36)" : "rgba(255, 255, 255, 0.36)";
+            ctx.beginPath();
+            for (let i = 0; i < ballCount; i++) {
+              const b = balls[i];
+              if (b.trailCount < 2) continue;
+              const mid = (b.trailHead - Math.max(1, Math.floor(b.trailCount / 2)) + TRAIL_LEN) % TRAIL_LEN;
+              ctx.moveTo(b.trailX[mid], b.trailY[mid]);
+              ctx.lineTo(b.x, b.y);
+            }
+            ctx.stroke();
           }
-          ctx.fill();
-          ctx.restore();
-        } else {
-          ctx.beginPath();
-          for (let i = 0; i < balls.length; i++) {
-            const b = balls[i];
-            ctx.moveTo(b.x + b.r, b.y);
-            ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+
+          // Balls (fast batched fillRect for >40 balls, single batched arc path for <=40 balls, zero shadowBlur)
+          ctx.fillStyle = slowTimer > 0 ? "#d7eeff" : "#ffffff";
+          if (ballCount > 40) {
+            const d = BALL_RADIUS * 1.85;
+            const halfD = d * 0.5;
+            for (let i = 0; i < ballCount; i++) {
+              const b = balls[i];
+              ctx.fillRect(b.x - halfD, b.y - halfD, d, d);
+            }
+          } else {
+            // Subtle fast halo behind balls when count is low
+            ctx.fillStyle = slowTimer > 0 ? "rgba(110, 192, 255, 0.24)" : "rgba(255, 255, 255, 0.2)";
+            ctx.beginPath();
+            for (let i = 0; i < ballCount; i++) {
+              const b = balls[i];
+              ctx.moveTo(b.x + b.r * 1.75, b.y);
+              ctx.arc(b.x, b.y, b.r * 1.75, 0, Math.PI * 2);
+            }
+            ctx.fill();
+
+            ctx.fillStyle = slowTimer > 0 ? "#d7eeff" : "#ffffff";
+            ctx.beginPath();
+            for (let i = 0; i < ballCount; i++) {
+              const b = balls[i];
+              ctx.moveTo(b.x + b.r, b.y);
+              ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+            }
+            ctx.fill();
           }
-          ctx.fill();
         }
 
         // Aim guide line when ready on Attempt 1 (clean minimal dotted vector)
@@ -1730,50 +1895,50 @@
         }
 
         // Sparks / Particles
-        for (let i = 0; i < particles.length; i++) {
-          const pt = particles[i];
-          const alpha = Math.max(0, pt.life / pt.maxLife);
-          ctx.globalAlpha = alpha;
-          ctx.fillStyle = pt.color;
-          ctx.fillRect(pt.x - pt.size / 2, pt.y - pt.size / 2, pt.size, pt.size);
+        if (particles.length > 0) {
+          for (let i = 0; i < particles.length; i++) {
+            const pt = particles[i];
+            ctx.globalAlpha = Math.max(0, pt.life / pt.maxLife);
+            ctx.fillStyle = pt.color;
+            ctx.fillRect(pt.x - pt.size / 2, pt.y - pt.size / 2, pt.size, pt.size);
+          }
+          ctx.globalAlpha = 1;
         }
-        ctx.globalAlpha = 1;
 
-        // Paddle (rounded coral-orange pill)
+        // Paddle (rounded coral-orange pill, cached gradient, zero shadowBlur)
         const px = paddle.x - paddle.w / 2;
         const py = PADDLE_Y - paddle.h / 2;
-        ctx.save();
-        if (paddle.flash > 0.05 || wideTimer > 0) {
-          ctx.shadowColor = wideTimer > 0 ? "#f4b644" : "#f78a5c";
-          ctx.shadowBlur = 10 + paddle.flash * 12;
+        if (paddle.flash > 0.08 || wideTimer > 0) {
+          drawRoundedRect(px - 3, py - 3, paddle.w + 6, paddle.h + 6, (paddle.h + 6) / 2);
+          ctx.fillStyle = wideTimer > 0
+            ? `rgba(244, 182, 68, ${0.18 + paddle.flash * 0.22})`
+            : `rgba(247, 138, 92, ${paddle.flash * 0.3})`;
+          ctx.fill();
         }
-        const pGrad = ctx.createLinearGradient(0, py, 0, py + paddle.h);
-        pGrad.addColorStop(0, wideTimer > 0 ? "#ffcf73" : "#ffaa7c");
-        pGrad.addColorStop(1, wideTimer > 0 ? "#eba034" : "#f27848");
         drawRoundedRect(px, py, paddle.w, paddle.h, paddle.h / 2);
-        ctx.fillStyle = pGrad;
+        ctx.fillStyle = wideTimer > 0 ? paddleWideGrad : paddleNormalGrad;
         ctx.fill();
-        ctx.restore();
 
-        // Center Status Popups (e.g. "x3 / 45 > 135", "WIDE / 5s", "BREACH")
+        // Center Status Popups (e.g. "x3 / 45 > 135", "WIDE / 5s", "BREACH") — zero shadowBlur
         for (let i = 0; i < popups.length; i++) {
           const pp = popups[i];
-          const a = Math.min(1, (pp.life / pp.maxLife) * 1.4);
-          ctx.save();
-          ctx.globalAlpha = a * 0.92;
+          const a = Math.min(1, (pp.life / pp.maxLife) * 1.4) * 0.92;
+          ctx.globalAlpha = a;
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
           ctx.font = "800 22px ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
+          ctx.fillStyle = "rgba(4, 8, 18, 0.75)";
+          ctx.fillText(pp.label, RING_CX, pp.y + 2);
           ctx.fillStyle = pp.color;
-          ctx.shadowColor = "rgba(0, 0, 0, 0.7)";
-          ctx.shadowBlur = 10;
           ctx.fillText(pp.label, RING_CX, pp.y);
           if (pp.sub) {
             ctx.font = "600 12px ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
+            ctx.fillStyle = "rgba(4, 8, 18, 0.75)";
+            ctx.fillText(pp.sub, RING_CX, pp.y + 21);
             ctx.fillStyle = "#eef4ff";
             ctx.fillText(pp.sub, RING_CX, pp.y + 20);
           }
-          ctx.restore();
+          ctx.globalAlpha = 1;
         }
 
         // HUD
