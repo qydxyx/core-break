@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.CoreBreak" parent="@android:style/Theme.NoTitleBar.Fullscreen">
+        <item name="android:windowBackground">#040812</item>
+        <item name="android:statusBarColor">#040812</item>
+        <item name="android:navigationBarColor">#040812</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>
